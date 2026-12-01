@@ -230,19 +230,63 @@ def test_scaling_check_resamples_before_failing(monkeypatch, tmp_path):
     assert small == (0.5, 0.6) and large == (2.0, 2.4), "the cheapest sample must win"
 
 
+def _best_memory_pair(tmp_path, mode, attempts=2):
+    """A `(small_peak, large_peak)` pair of write peaks, re-sampled while the
+    pair still fails the memory bound.
+
+    The same contract as [`_best_linear_pair`]: one sample per size when the
+    run is healthy, and the per-size minimum kept across re-samples, because
+    co-tenant load and dask's thread scheduling only ever *add* to a peak.
+    A release gate on this host saw one sample in three land 90-200 MiB above
+    the rest for identical code -- a pre-feature control tree failed the same
+    way -- so a single noisy sample must not fail the gate (a real quadratic
+    flush raises every sample by ~4x the table).
+    """
+    small = large = None
+    for _ in range(attempts):
+        _, s, _, _ = _write(tmp_path, SMALL, mode)
+        _, l, _, _ = _write(tmp_path, LARGE, mode)
+        small = s if small is None else min(small, s)
+        large = l if large is None else min(large, l)
+        if large - small < 0.25 * _table_mib(LARGE) - 0.25 * _table_mib(SMALL):
+            break
+    return small, large
+
+
 @pytest.mark.parametrize("mode", ["append", "update"])
 def test_new_table_write_memory_does_not_grow_with_the_table(tmp_path, mode):
     """Four times the rows at the same chunk: the peak may move by a fraction
     of the extra table, not by a multiple of it.  (Before casacure grew
     tables in place, each flush regrew the table from buffered cells and the
     peak rose by ~4x the table; now 64k -> 256k rows moves it ~16 MiB for
-    ~280 MiB more table.)"""
-    _, small, _, _ = _write(tmp_path, SMALL, mode)
-    _, large, _, _ = _write(tmp_path, LARGE, mode)
+    ~280 MiB more table.)  Re-sampled before failing (see
+    [`_best_memory_pair`])."""
+    small, large = _best_memory_pair(tmp_path, mode)
     extra_table = _table_mib(LARGE) - _table_mib(SMALL)
     assert large - small < 0.25 * extra_table, (
         f"{mode}: peak {small:.0f} -> {large:.0f} MiB for {extra_table:.0f} MiB more table"
     )
+
+
+def test_memory_check_resamples_before_failing(monkeypatch, tmp_path):
+    """A first sample inflated by a co-tenant's memory pressure is
+    re-measured, and the smallest peak per size is kept."""
+    loaded = {"small": 0, "large": 0}
+
+    def fake_write(path, nrow, mode):
+        size = "small" if nrow == SMALL else "large"
+        loaded[size] += 1
+        if loaded[size] == 1:
+            # both inflated, and unequally so the pair looks superlinear
+            peak = 4000.0 if size == "small" else 4500.0
+        else:
+            peak = 272.0 if size == "small" else 342.0
+        return path, peak, 0.5, 0.4
+
+    monkeypatch.setattr(sys.modules[__name__], "_write", fake_write)
+    small, large = _best_memory_pair(tmp_path, "append")
+    assert (loaded["small"], loaded["large"]) == (2, 2), "must re-sample both sizes"
+    assert (small, large) == (272.0, 342.0), "the smallest peak must win"
 
 
 @pytest.mark.parametrize("mode", ["append", "update"])
