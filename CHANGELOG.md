@@ -5,6 +5,8 @@ subtasks are moved here.
 
 ## [Unreleased]
 
+## [3.8.46] - 2026-12-02
+
 ### Added
 
 - **`clearcal`: CASA's `casatasks.clearcal(vis, field, spw, intent,
