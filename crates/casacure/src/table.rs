@@ -1040,42 +1040,37 @@ fn build_tsm_data(
     // empty cell is written as a zero-filled cradle cell; mixed empty/real
     // cells would otherwise fail the tile writer's uniform-cell-size check
     // (a column added to a non-empty table and filled in chunks, e.g.
-    // `clearcal`'s scratch columns over a variable-shape DATA).
+    // `clearcal`'s scratch columns over a variable-shape DATA).  The zero
+    // cell is built once and substituted at encode time -- no copy of the
+    // column's cells.
     let cradle_elems: i64 = cradle.iter().map(|&d| d.max(0)).product();
-    let normalize_defaults = cradle_elems > 0
+    let zero_data = (cradle_elems > 0
         && values[col]
             .iter()
-            .any(|v| matches!(v, RecordValue::Array(arr) if arr.data.is_empty()));
-    let default_cell = || {
-        let zeros = default_array_data(cd.data_type, cradle_elems as usize);
-        RecordValue::Array(crate::record::ArrayValue {
-            shape: cradle.iter().rev().map(|&d| d as u32).collect(),
-            data: zeros,
-        })
+            .any(|v| matches!(v, RecordValue::Array(arr) if arr.data.is_empty())))
+    .then(|| default_array_data(cd.data_type, cradle_elems as usize));
+    let zero_bools: &[bool] = match &zero_data {
+        Some(crate::record::ArrayData::Bool(v)) => v,
+        _ => &[],
     };
-    let normalized: Vec<RecordValue> = if normalize_defaults {
-        values[col]
-            .iter()
-            .map(|v| match v {
-                RecordValue::Array(arr) if arr.data.is_empty() => default_cell(),
-                other => other.clone(),
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let col_values: &[RecordValue] = if normalize_defaults {
-        &normalized
-    } else {
-        &values[col]
+    let zero_bytes = match &zero_data {
+        Some(data) => Some(
+            crate::tsm::tsm_encode_cell(big_endian, cd.data_type, data).map_err(|e| {
+                TableCreateError::Io(std::io::Error::other(format!(
+                    "encode {}.{}: {e}",
+                    desc.name, cd.name
+                )))
+            })?,
+        ),
+        None => None,
     };
     if cd.data_type == crate::record::DataType::Bool {
         // Typed-buffer bool write: pack the row bit-slices straight into the
         // tile bitstream — no per-row `Vec<u8>` cells, no `encode_bits`
         // intermediate.  The tiles hold the identical layout (rows
         // bit-contiguous, LSB-first) to the byte-cell path.
-        let mut rows: Vec<&[bool]> = Vec::with_capacity(col_values.len());
-        for value in col_values {
+        let mut rows: Vec<&[bool]> = Vec::with_capacity(values[col].len());
+        for value in &values[col] {
             let RecordValue::Array(arr) = value else {
                 return Err(TableCreateError::NotScalar(format!(
                     "{}.{}: expected an array value",
@@ -1088,6 +1083,10 @@ fn build_tsm_data(
                     desc.name, cd.name
                 )));
             };
+            if v.is_empty() && !zero_bools.is_empty() {
+                rows.push(zero_bools);
+                continue;
+            }
             if (v.len() as i64) != cradle.iter().product::<i64>() {
                 return Err(TableCreateError::NotScalar(format!(
                     "{}.{}: bool cell length {} does not match shape {cradle:?}",
@@ -1114,14 +1113,18 @@ fn build_tsm_data(
             )))
         });
     }
-    let mut cells: Vec<Vec<u8>> = Vec::with_capacity(col_values.len());
-    for value in col_values {
+    let mut cells: Vec<Vec<u8>> = Vec::with_capacity(values[col].len());
+    for value in &values[col] {
         let RecordValue::Array(arr) = value else {
             return Err(TableCreateError::NotScalar(format!(
                 "{}.{}: expected an array value",
                 desc.name, cd.name
             )));
         };
+        if arr.data.is_empty() {
+            cells.push(zero_bytes.clone().unwrap_or_default());
+            continue;
+        }
         cells.push(
             crate::tsm::tsm_encode_cell(big_endian, cd.data_type, &arr.data).map_err(|e| {
                 TableCreateError::Io(std::io::Error::other(format!(
