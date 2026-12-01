@@ -1034,13 +1034,48 @@ fn build_tsm_data(
             logical.into_iter().rev().collect()
         }
     };
+    // A never-written row of a variable-shape column arrives here as the
+    // column default: an empty array (`default_cell_value`).  Tiled storage
+    // is dense -- the reader visits an unset tiled cell as zeros -- so an
+    // empty cell is written as a zero-filled cradle cell; mixed empty/real
+    // cells would otherwise fail the tile writer's uniform-cell-size check
+    // (a column added to a non-empty table and filled in chunks, e.g.
+    // `clearcal`'s scratch columns over a variable-shape DATA).
+    let cradle_elems: i64 = cradle.iter().map(|&d| d.max(0)).product();
+    let normalize_defaults = cradle_elems > 0
+        && values[col]
+            .iter()
+            .any(|v| matches!(v, RecordValue::Array(arr) if arr.data.is_empty()));
+    let default_cell = || {
+        let zeros = default_array_data(cd.data_type, cradle_elems as usize);
+        RecordValue::Array(crate::record::ArrayValue {
+            shape: cradle.iter().rev().map(|&d| d as u32).collect(),
+            data: zeros,
+        })
+    };
+    let normalized: Vec<RecordValue> = if normalize_defaults {
+        values[col]
+            .iter()
+            .map(|v| match v {
+                RecordValue::Array(arr) if arr.data.is_empty() => default_cell(),
+                other => other.clone(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let col_values: &[RecordValue] = if normalize_defaults {
+        &normalized
+    } else {
+        &values[col]
+    };
     if cd.data_type == crate::record::DataType::Bool {
         // Typed-buffer bool write: pack the row bit-slices straight into the
         // tile bitstream — no per-row `Vec<u8>` cells, no `encode_bits`
         // intermediate.  The tiles hold the identical layout (rows
         // bit-contiguous, LSB-first) to the byte-cell path.
-        let mut rows: Vec<&[bool]> = Vec::with_capacity(values[col].len());
-        for value in &values[col] {
+        let mut rows: Vec<&[bool]> = Vec::with_capacity(col_values.len());
+        for value in col_values {
             let RecordValue::Array(arr) = value else {
                 return Err(TableCreateError::NotScalar(format!(
                     "{}.{}: expected an array value",
@@ -1079,8 +1114,8 @@ fn build_tsm_data(
             )))
         });
     }
-    let mut cells: Vec<Vec<u8>> = Vec::with_capacity(values[col].len());
-    for value in &values[col] {
+    let mut cells: Vec<Vec<u8>> = Vec::with_capacity(col_values.len());
+    for value in col_values {
         let RecordValue::Array(arr) = value else {
             return Err(TableCreateError::NotScalar(format!(
                 "{}.{}: expected an array value",
@@ -1808,7 +1843,12 @@ impl Table {
         s.push_str(&kv("comment", &json(&cd.comment)));
         if matches!(cd.kind, crate::tabledesc::ColumnKind::Array) {
             s.push(',');
-            s.push_str(&format!("\"ndim\":{}", cd.ndim.max(0)));
+            // `ndim` as stored (like the Python binding's getcoldesc):
+            // -1 is a column of unconstrained shape and must round-trip --
+            // clamping it to 0 made a clone of a variable-shape DATA
+            // (`clearcal`, `addImagingColumns`) look like a scalar column to
+            // dask-ms, which then dropped it from the dataset.
+            s.push_str(&format!("\"ndim\":{}", cd.ndim));
             if let Some(shape) = &cd.shape {
                 if !shape.is_empty() {
                     s.push_str(",\"shape\":[");
@@ -5315,8 +5355,31 @@ fn clear_bits(buf: &mut [u8], bit: usize, n: usize) {
 /// Public because a read of a row the table does not have yet — `addrows`
 /// before the first flush, or a column added this session — must answer with
 /// this default, exactly like casacore's `ColumnSet` defaults.
+/// `n` zero elements in `dt`'s array variant (the fill of a default cell).
+pub(crate) fn default_array_data(
+    dt: crate::record::DataType,
+    n: usize,
+) -> crate::record::ArrayData {
+    use crate::record::ArrayData;
+    match dt {
+        crate::record::DataType::Bool => ArrayData::Bool(vec![false; n]),
+        crate::record::DataType::UChar => ArrayData::UChar(vec![0; n]),
+        crate::record::DataType::UShort => ArrayData::UShort(vec![0; n]),
+        crate::record::DataType::Short => ArrayData::Short(vec![0; n]),
+        crate::record::DataType::Int => ArrayData::Int(vec![0; n]),
+        crate::record::DataType::UInt => ArrayData::UInt(vec![0; n]),
+        crate::record::DataType::Int64 => ArrayData::Int64(vec![0; n]),
+        crate::record::DataType::Float => ArrayData::Float(vec![0.0; n]),
+        crate::record::DataType::Double => ArrayData::Double(vec![0.0; n]),
+        crate::record::DataType::Complex => ArrayData::Complex(vec![(0.0, 0.0); n]),
+        crate::record::DataType::DComplex => ArrayData::DComplex(vec![(0.0, 0.0); n]),
+        crate::record::DataType::String => ArrayData::String(vec![String::new(); n]),
+        _ => ArrayData::Double(Vec::new()),
+    }
+}
+
 pub fn default_cell_value(cd: &crate::tabledesc::ColumnDesc) -> Option<RecordValue> {
-    use crate::record::{ArrayData, ArrayValue};
+    use crate::record::ArrayValue;
     match &cd.kind {
         crate::tabledesc::ColumnKind::Scalar(default) => Some(default.clone()),
         crate::tabledesc::ColumnKind::Array => {
@@ -5337,21 +5400,7 @@ pub fn default_cell_value(cd: &crate::tabledesc::ColumnDesc) -> Option<RecordVal
             } else {
                 shape.iter().map(|&d| d.max(0) as usize).product()
             };
-            let data = match cd.data_type {
-                crate::record::DataType::Bool => ArrayData::Bool(vec![false; n]),
-                crate::record::DataType::UChar => ArrayData::UChar(vec![0; n]),
-                crate::record::DataType::UShort => ArrayData::UShort(vec![0; n]),
-                crate::record::DataType::Short => ArrayData::Short(vec![0; n]),
-                crate::record::DataType::Int => ArrayData::Int(vec![0; n]),
-                crate::record::DataType::UInt => ArrayData::UInt(vec![0; n]),
-                crate::record::DataType::Int64 => ArrayData::Int64(vec![0; n]),
-                crate::record::DataType::Float => ArrayData::Float(vec![0.0; n]),
-                crate::record::DataType::Double => ArrayData::Double(vec![0.0; n]),
-                crate::record::DataType::Complex => ArrayData::Complex(vec![(0.0, 0.0); n]),
-                crate::record::DataType::DComplex => ArrayData::DComplex(vec![(0.0, 0.0); n]),
-                crate::record::DataType::String => ArrayData::String(vec![String::new(); n]),
-                _ => ArrayData::Double(Vec::new()),
-            };
+            let data = default_array_data(cd.data_type, n);
             Some(RecordValue::Array(ArrayValue {
                 shape: shape.iter().map(|&d| d.max(0) as u32).collect(),
                 data,

@@ -5,6 +5,7 @@
 
 pub mod aipsio;
 pub mod astro;
+pub mod clearcal;
 pub mod columnset;
 pub mod datafile;
 mod flushgate;

@@ -5,6 +5,55 @@ subtasks are moved here.
 
 ## [Unreleased]
 
+### Added
+
+- **`clearcal`: CASA's `casatasks.clearcal(vis, field, spw, intent,
+  addmodel)` as a streaming in-place pass** — `casacure.tables.clearcal(msname,
+  addmodel=False, field='', intent='')` plus the Rust `casacure::clearcal`
+  core and `casacure::clearcal::clear_model_keywords_only`.  The scratch
+  columns are created as clones of `DATA`'s descriptor
+  (`TableCopy::cloneColumnTyped` parity: same element type, same data
+  manager, `TiledModel`/`TiledCorrected` groups, `DATA`'s column keywords)
+  and initialised over the whole dataset with `field`/`intent` ignored,
+  exactly as CASA ignores its selection on that path; with `CORRECTED_DATA`
+  already present the reset honours `field` (comma-separated FIELD_IDs or
+  exact FIELD.NAME values) and `intent` (comma-separated case-insensitive
+  `*`/`?` patterns matched against `STATE.OBS_MODE`) as CASA's `selectvis`
+  does.  `MODEL_DATA` is unity in total intensity and zero in the
+  cross-hands (CORR_TYPE 6/7/10/11: RL, LR, XY, YX — `VisSetUtil::initScrCols`'s
+  fill), and the on-the-fly model keywords (`definedmodel_field_<id>` and
+  the keys they name, in the main table and SOURCE subtable) are removed
+  where CASA's `initcalset(1)` / `addScrCols(addModel)` remove them.  The
+  data movement is one streaming row-chunked pass (a chunk targets ~64 MiB
+  and is flushed before the next is read), so peak memory tracks the chunk
+  rather than the table; CASA writes a created `MODEL_DATA` twice and this
+  writes every cell once.  The binding runs around the shared writable
+  backing (pending writes flushed first, the backing re-materialised
+  afterwards), so live handles see the result.
+
+### Fixed
+
+- **A tiled column added to a non-empty table can be filled in chunks**
+  (`build_tsm_data`): the never-yet-written rows of a variable-shape column
+  arrive as its default cell -- an empty array -- and were rejected by the
+  tile writer's uniform-cell-size check ("unsupported tiled element type
+  Complex" for a complex column), so `addcols` + a chunked `putcol` stream
+  died on the first flush of any table above one chunk.  An empty cell is
+  now written as a zero-filled cell of the column's shape, which is what
+  the reader already assumes for unset tiled cells.
+- **`clearcal` clones keep `DATA`'s data manager** (`TableCopy::cloneColumnTyped`
+  clones the storage manager too).  The clone previously forced
+  `TiledShapeStMan` whenever `DATA` was not tiled (the `addImagingColumns`
+  convention), which a StandardStMan `DATA` with variable-shape cells cannot
+  back at scale; a StandardStMan clone keeps the per-row layout.
+- **`getcoldesc` keeps an unconstrained column's `ndim` of -1** instead of
+  clamping it to 0 (which the Python binding's `getcoldesc` never did).  A
+  clone of a variable-shape `DATA` (`clearcal`, the Rust
+  `addImagingColumns`) came out looking like a scalar column, and dask-ms
+  dropped it from the dataset with "Scalars in column ... are not currently
+  handled" — so a scratch column created over a variable-shape MS never
+  reached an `xds_to_table` write.
+
 ## [3.8.45] - 2026-11-16
 
 ### Fixed

@@ -38,6 +38,8 @@ pub enum MsUtilError {
     /// The MS exists but has no `DATA` column (`addImagingColumns`
     /// raises `ValueError('Column DATA does not exist')` in python-casacore).
     NoDataColumn,
+    /// A bad `field`/`intent` selection (`clearcal`).
+    Selection(String),
     /// A storage-layer failure (read, write, flush).
     Storage(String),
 }
@@ -47,6 +49,7 @@ impl std::fmt::Display for MsUtilError {
         match self {
             MsUtilError::NotATable(p) => write!(f, "{p}: not a CASA table"),
             MsUtilError::NoDataColumn => write!(f, "Column DATA does not exist"),
+            MsUtilError::Selection(e) => write!(f, "selection error: {e}"),
             MsUtilError::Storage(e) => write!(f, "storage error: {e}"),
         }
     }
@@ -61,7 +64,7 @@ fn storage(e: impl std::fmt::Display) -> MsUtilError {
 /// Parse one column's `getcoldesc` JSON dict back into a `ColumnDesc`, by
 /// wrapping it as a one-column table-desc record (the same deserializer
 /// `addcols` uses, so the clone goes in with the same field mapping).
-fn parse_coldesc(json: &str) -> Result<ColumnDesc, MsUtilError> {
+pub(crate) fn parse_coldesc(json: &str) -> Result<ColumnDesc, MsUtilError> {
     let wrapped = format!("{{\"__col__\":{json}}}");
     let desc = crate::tabledesc::TableDesc::from_desc_json(&wrapped)
         .map_err(|e| MsUtilError::Storage(e.to_string()))?;
@@ -76,7 +79,7 @@ fn parse_coldesc(json: &str) -> Result<ColumnDesc, MsUtilError> {
 /// `makecoldesc(name, cdesc)` does). Each cloned column gets its own group —
 /// matching python-casacore's `msutil.py`, which names them `modeldata`,
 /// `correcteddata` and `imagingweight`.
-fn clone_col(cd: &ColumnDesc, name: &str, comment: &str, group: &str) -> ColumnDesc {
+pub(crate) fn clone_col(cd: &ColumnDesc, name: &str, comment: &str, group: &str) -> ColumnDesc {
     let mut c = cd.clone();
     c.name = name.to_string();
     c.comment = comment.to_string();

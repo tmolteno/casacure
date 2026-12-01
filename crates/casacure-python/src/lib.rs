@@ -210,6 +210,48 @@ fn remove_imaging_columns(py: Python<'_>, msname: &Bound<'_, PyAny>) -> PyResult
     Ok(pyo3::types::PyList::new(py, removed)?.into_any().unbind())
 }
 
+/// `clearcal(msname, addmodel=False, field='', intent='')` — CASA's
+/// `casatasks.clearcal`: (re)initialise the calibration scratch columns of
+/// the MS at `msname`, in place.
+///
+/// `CORRECTED_DATA` is reset to `DATA` and `MODEL_DATA` to unity in total
+/// intensity (zero in the cross-hands); a missing `CORRECTED_DATA` is
+/// created from `DATA`'s descriptor (and `MODEL_DATA` with `addmodel=True`),
+/// initialised over the whole dataset with `field`/`intent` ignored — the
+/// CASA rules.  With the columns already present, `field` (comma-separated
+/// FIELD_IDs or exact FIELD.NAME values) and `intent` (comma-separated
+/// case-insensitive `*`/`?` patterns matched against `STATE.OBS_MODE`)
+/// restrict the reset to the selected rows, as `clearcal`'s `field=` and
+/// `intent=` do.
+///
+/// Returns a dict: `added` (columns created), `initialized_rows`,
+/// `selection_ignored`, `cleared_model_keywords`.  Call with no other
+/// writable handles open on the MS: the pass writes the table itself.
+#[pyfunction]
+#[pyo3(
+    name = "clearcal",
+    signature = (msname, addmodel = false, field = "", intent = "")
+)]
+fn clearcal(
+    _py: Python<'_>,
+    msname: &Bound<'_, PyAny>,
+    addmodel: bool,
+    field: &str,
+    intent: &str,
+) -> PyResult<Py<PyAny>> {
+    let path = table::path_string(msname)?;
+    let report = table::run_out_of_band(std::path::Path::new(&path), || {
+        ::casacure::clearcal::clearcal(std::path::Path::new(&path), addmodel, field, intent)
+    })?;
+    let py = _py;
+    let d = pyo3::types::PyDict::new(py);
+    d.set_item("added", report.added)?;
+    d.set_item("initialized_rows", report.initialized_rows)?;
+    d.set_item("selection_ignored", report.selection_ignored)?;
+    d.set_item("cleared_model_keywords", report.cleared_model_keywords)?;
+    Ok(d.into_any().unbind())
+}
+
 /// The `tables` submodule (drop-in for `casacore.tables`).
 fn tables_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let m = PyModule::new(parent.py(), "tables")?;
@@ -233,6 +275,7 @@ fn tables_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(helpers::tablecopy, &m)?)?;
     m.add_function(wrap_pyfunction!(add_imaging_columns, &m)?)?;
     m.add_function(wrap_pyfunction!(remove_imaging_columns, &m)?)?;
+    m.add_function(wrap_pyfunction!(clearcal, &m)?)?;
     // Give the factories a resolvable `__module__` so dask-ms can pickle the
     // TableProxy (which pickles the factory callable).
     for name in ["table", "taql", "default_ms", "default_ms_subtable"] {

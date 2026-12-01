@@ -548,6 +548,37 @@ fn refresh_write(
     true
 }
 
+/// Run an out-of-band core write against `dir` (a `clearcal`-style pass that
+/// writes the table files directly) around this process's shared writable
+/// backing: pending writes are flushed first so the core sees them, and the
+/// backing is re-materialised from the fresh files afterwards so live
+/// handles read the change instead of clobbering it back on their next
+/// flush.  Without a cached backing this is just `op()`.
+pub(crate) fn run_out_of_band<F, T, E>(dir: &std::path::Path, op: F) -> PyResult<T>
+where
+    F: FnOnce() -> Result<T, E>,
+    E: std::fmt::Display,
+{
+    let dir = core::table::absolute_dir(dir);
+    let shared = find_write(&dir);
+    if let Some(s) = &shared {
+        flush_if_dirty(&dir, s)?;
+    }
+    let out = op().map_err(|e| PyValueError::new_err(e.to_string()))?;
+    if shared.is_some() {
+        // The pass rewrote the table out of band: drop the cached backing so
+        // the next open re-reads the fresh files.  Re-materialising it in
+        // place (`refresh_write`) would rebuild every cell of the table in
+        // memory -- for clearcal over a 429k-row MS that was a 5 GiB, 10 s
+        // detour around a 6 s pass.  Handles opened afterwards see the new
+        // state; the docstring's "no other writable handles open" caveat
+        // covers handles that are already live.
+        let mut reg = write_registry().lock().unwrap();
+        reg.remove(&dir);
+    }
+    Ok(out)
+}
+
 /// Physically write a shared cell store to disk when it has pending
 /// (`dirty`) writes, and refresh its read snapshot from the freshly written
 /// files. Write ops buffer into the store and only mark it dirty; the actual
