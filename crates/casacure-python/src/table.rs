@@ -143,7 +143,9 @@ impl Drop for Table {
         };
         if let Inner::Write { shared } = inner {
             let scratch = shared.lock().map(|w| w.scratch.is_some()).unwrap_or(false);
-            if scratch && std::sync::Arc::strong_count(shared) <= 2 {
+            // The registry holds a Weak now, so the last handle is strong
+            // count 1 (this one).
+            if scratch && std::sync::Arc::strong_count(shared) <= 1 {
                 if let Ok(mut reg) = write_registry().lock() {
                     reg.remove(std::path::Path::new(&self.path));
                 }
@@ -251,30 +253,38 @@ impl DirPin {
 /// re-materialised by the next writable open).
 static WRITE_REGISTRY: std::sync::OnceLock<
     std::sync::Mutex<
-        std::collections::HashMap<std::path::PathBuf, std::sync::Arc<std::sync::Mutex<WriteData>>>,
+        std::collections::HashMap<std::path::PathBuf, std::sync::Weak<std::sync::Mutex<WriteData>>>,
     >,
 > = std::sync::OnceLock::new();
 
 fn write_registry() -> &'static std::sync::Mutex<
-    std::collections::HashMap<std::path::PathBuf, std::sync::Arc<std::sync::Mutex<WriteData>>>,
+    std::collections::HashMap<std::path::PathBuf, std::sync::Weak<std::sync::Mutex<WriteData>>>,
 > {
     WRITE_REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 /// Link `dir` to `shared`, replacing any earlier backing (so a table
-/// re-created in this process gets fresh state).
+/// re-created in this process gets fresh state).  Weakly: while any handle
+/// is open the backing is shared by them all (later writable handles
+/// accumulate into the one cell store), but a table whose handles have all
+/// closed releases its mapped files instead of holding their descriptors
+/// for the process's life -- a suite that opens many tables one after
+/// another used to pin every one of them open (and die on `ulimit -n`).
 fn register_write(dir: &std::path::Path, shared: &std::sync::Arc<std::sync::Mutex<WriteData>>) {
     let mut reg = write_registry().lock().unwrap();
-    reg.insert(dir.to_path_buf(), std::sync::Arc::clone(shared));
+    reg.insert(dir.to_path_buf(), std::sync::Arc::downgrade(shared));
 }
 
-/// The shared backing for `dir` created earlier in this process (strong refs:
-/// stays live so later writable handles accumulate into the one cell store).
-/// A backing whose directory has since been deleted (and perhaps re-created)
-/// is dropped from the registry instead: its cells belong to the old table.
+/// The shared backing for `dir` created earlier in this process, while some
+/// handle still holds it.  A backing whose directory has since been deleted
+/// (and perhaps re-created) is dropped from the registry instead: its cells
+/// belong to the old table.
 fn find_write(dir: &std::path::Path) -> Option<std::sync::Arc<std::sync::Mutex<WriteData>>> {
     let mut reg = write_registry().lock().unwrap();
-    let shared = reg.get(dir).cloned()?;
+    let Some(shared) = reg.get(dir)?.upgrade() else {
+        reg.remove(dir);
+        return None;
+    };
     let current = shared.lock().unwrap().pin.is_current(dir);
     if current {
         Some(shared)
@@ -4012,10 +4022,10 @@ pub fn taql(
     if !touched.is_empty() {
         let mut reg = write_registry().lock().unwrap();
         for dir in &touched {
-            if let Some(shared) = reg.get(dir) {
+            if let Some(shared) = reg.get(dir).and_then(std::sync::Weak::upgrade) {
                 // The taql path owns these tables' writes; keep their
                 // replacement backing lock-free as before.
-                if !refresh_write(dir, shared, core::lockfile::LockOptions::no_locking()) {
+                if !refresh_write(dir, &shared, core::lockfile::LockOptions::no_locking()) {
                     reg.remove(dir);
                 }
             }

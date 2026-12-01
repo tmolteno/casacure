@@ -33,6 +33,13 @@ subtasks are moved here.
 
 ### Fixed
 
+- **A table's writable backing no longer outlives its handles.**  The Python
+  binding's write registry held a strong reference per table opened in the
+  process, pinning every mapped file open for the rest of it -- a suite that
+  opened a few hundred tables (or a run that visited many MSs) exhausted the
+  descriptor limit at the common `ulimit -n 1024`.  The registry is weak
+  now: while any handle is open the backing is still shared by them all, and
+  the last close releases it and its files.
 - **A tiled column added to a non-empty table can be filled in chunks**
   (`build_tsm_data`): the never-yet-written rows of a variable-shape column
   arrive as its default cell -- an empty array -- and were rejected by the
