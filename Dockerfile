@@ -30,8 +30,10 @@ ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain stable --component rustfmt,clippy
 ENV PATH="/opt/cargo/bin:$PATH"
 
+# dask-ms is test-only (the daskms tests are importorskip-ed); cap it below
+# 0.3, whose table path the suite has not been validated against.
 RUN pip install --no-cache-dir \
-        maturin numpy pytest python-casacore dask-ms xarray astropy
+        maturin numpy pytest python-casacore 'dask-ms<0.3' xarray astropy
 
 WORKDIR /src
 
