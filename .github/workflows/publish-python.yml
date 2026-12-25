@@ -73,9 +73,18 @@ jobs:
           - platform: macos-15
             target: aarch64-apple-darwin
             abi3: true
+          # rustc 1.101.0 (the `stable` channel from 2026-12-24) hits a
+          # codegen ICE compiling the numpy crate on windows-msvc
+          # (rust-lang/rust#164207, "place local already assigned to");
+          # 1.100.1 is the last stable that builds the wheel (v3.8.46 did).
+          # Pin the Windows wheel to it until a stable release fixes the ICE,
+          # so a runner's rustup auto-updating `stable` cannot break publish.
+          # Scoped to the build job: local builds, CI lints and the pre-push
+          # gate keep using the repo's `rust-toolchain.toml` (`stable`).
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             abi3: true
+            rust-toolchain: "1.100.1"
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -90,6 +99,10 @@ jobs:
         with:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
+          # Empty for every job but Windows: maturin-action then falls back to
+          # the repo's rust-toolchain.toml (`stable`).  Windows pins 1.100.1
+          # (see the matrix comment) because rustc 1.101.0 ICEs on windows-msvc.
+          rust-toolchain: ${{ matrix.rust-toolchain }}
           # --sdist on the x86_64 manylinux abi3 job produces the source
           # distribution (maturin-action has no 'sdist' input).
           args: >-
