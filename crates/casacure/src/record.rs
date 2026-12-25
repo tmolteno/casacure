@@ -170,7 +170,7 @@ impl RecordDesc {
     fn read(r: &mut Reader<'_>) -> Result<RecordDesc, RecordError> {
         let (version, _) = r.read_object(false, "RecordDesc")?;
         let nfields = r.read_i32()?;
-        let mut fields = Vec::with_capacity(nfields.max(0) as usize);
+        let mut fields = Vec::with_capacity(r.capacity_for(nfields.max(0) as usize));
         for _ in 0..nfields.max(0) {
             let name = r.read_string()?;
             let data_type = DataType::from_i32(r.read_i32()?)?;
@@ -506,7 +506,7 @@ fn read_array(r: &mut Reader<'_>, elem: DataType) -> Result<ArrayValue, RecordEr
         }));
     }
     let ndim = r.read_u32()? as usize;
-    let mut shape = Vec::with_capacity(ndim);
+    let mut shape = Vec::with_capacity(r.capacity_for(ndim));
     for _ in 0..ndim {
         shape.push(r.read_u32()?);
     }
@@ -517,58 +517,101 @@ fn read_array(r: &mut Reader<'_>, elem: DataType) -> Result<ArrayValue, RecordEr
         }
     }
     let nelem = r.read_u32()? as usize;
+    // Issue #50: cap the element reservation at the bytes the stream still
+    // holds -- one byte per element is the floor for every type -- so a
+    // damaged count cannot ask the allocator for a huge reservation before
+    // the decode loop finds the stream too short.
+    let cap = r.capacity_for(nelem);
     let data = match elem {
         DataType::Bool => {
             let nbytes = nelem.div_ceil(8);
-            let mut packed = Vec::with_capacity(nbytes);
+            let mut packed = Vec::with_capacity(nbytes.min(r.remaining()));
             for _ in 0..nbytes {
                 packed.push(r.read_u8()?);
             }
-            ArrayData::Bool(
-                (0..nelem)
-                    .map(|i| packed[i / 8] >> (i % 8) & 1 != 0)
-                    .collect(),
-            )
+            let mut out = Vec::with_capacity(cap);
+            for i in 0..nelem {
+                out.push(packed[i / 8] >> (i % 8) & 1 != 0);
+            }
+            ArrayData::Bool(out)
         }
         DataType::Char | DataType::UChar => {
-            ArrayData::UChar((0..nelem).map(|_| r.read_u8()).collect::<Result<_, _>>()?)
+            let mut out = Vec::with_capacity(cap);
+            for _ in 0..nelem {
+                out.push(r.read_u8()?);
+            }
+            ArrayData::UChar(out)
         }
         DataType::Short => {
-            ArrayData::Short((0..nelem).map(|_| r.read_i16()).collect::<Result<_, _>>()?)
+            let mut out = Vec::with_capacity(cap);
+            for _ in 0..nelem {
+                out.push(r.read_i16()?);
+            }
+            ArrayData::Short(out)
         }
         DataType::UShort => {
-            ArrayData::UShort((0..nelem).map(|_| r.read_u16()).collect::<Result<_, _>>()?)
+            let mut out = Vec::with_capacity(cap);
+            for _ in 0..nelem {
+                out.push(r.read_u16()?);
+            }
+            ArrayData::UShort(out)
         }
         DataType::Int => {
-            ArrayData::Int((0..nelem).map(|_| r.read_i32()).collect::<Result<_, _>>()?)
+            let mut out = Vec::with_capacity(cap);
+            for _ in 0..nelem {
+                out.push(r.read_i32()?);
+            }
+            ArrayData::Int(out)
         }
         DataType::UInt => {
-            ArrayData::UInt((0..nelem).map(|_| r.read_u32()).collect::<Result<_, _>>()?)
+            let mut out = Vec::with_capacity(cap);
+            for _ in 0..nelem {
+                out.push(r.read_u32()?);
+            }
+            ArrayData::UInt(out)
         }
         DataType::Int64 => {
-            ArrayData::Int64((0..nelem).map(|_| r.read_i64()).collect::<Result<_, _>>()?)
+            let mut out = Vec::with_capacity(cap);
+            for _ in 0..nelem {
+                out.push(r.read_i64()?);
+            }
+            ArrayData::Int64(out)
         }
         DataType::Float => {
-            ArrayData::Float((0..nelem).map(|_| r.read_f32()).collect::<Result<_, _>>()?)
+            let mut out = Vec::with_capacity(cap);
+            for _ in 0..nelem {
+                out.push(r.read_f32()?);
+            }
+            ArrayData::Float(out)
         }
         DataType::Double => {
-            ArrayData::Double((0..nelem).map(|_| r.read_f64()).collect::<Result<_, _>>()?)
+            let mut out = Vec::with_capacity(cap);
+            for _ in 0..nelem {
+                out.push(r.read_f64()?);
+            }
+            ArrayData::Double(out)
         }
-        DataType::Complex => ArrayData::Complex(
-            (0..nelem)
-                .map(|_| Ok((r.read_f32()?, r.read_f32()?)))
-                .collect::<Result<_, AipsIoError>>()?,
-        ),
-        DataType::DComplex => ArrayData::DComplex(
-            (0..nelem)
-                .map(|_| Ok((r.read_f64()?, r.read_f64()?)))
-                .collect::<Result<_, AipsIoError>>()?,
-        ),
-        DataType::String => ArrayData::String(
-            (0..nelem)
-                .map(|_| r.read_string())
-                .collect::<Result<_, _>>()?,
-        ),
+        DataType::Complex => {
+            let mut out = Vec::with_capacity(cap);
+            for _ in 0..nelem {
+                out.push((r.read_f32()?, r.read_f32()?));
+            }
+            ArrayData::Complex(out)
+        }
+        DataType::DComplex => {
+            let mut out = Vec::with_capacity(cap);
+            for _ in 0..nelem {
+                out.push((r.read_f64()?, r.read_f64()?));
+            }
+            ArrayData::DComplex(out)
+        }
+        DataType::String => {
+            let mut out = Vec::with_capacity(cap);
+            for _ in 0..nelem {
+                out.push(r.read_string()?);
+            }
+            ArrayData::String(out)
+        }
         dt => return Err(RecordError::UnknownDataType(data_type_code(dt))),
     };
     Ok(ArrayValue { shape, data })
@@ -1714,6 +1757,56 @@ mod tests {
         assert_eq!(desc.fields[0].comment, "a comment");
         assert_eq!(desc.fields[1].data_type, DataType::ArrayString);
         assert_eq!(desc.fields[1].shape, Some(vec![-1]));
+    }
+
+    /// Issue #50: a RecordDesc `nfields` count far beyond the buffer must be
+    /// the ordinary truncation error, not a huge reservation.
+    #[test]
+    fn huge_nfields_is_truncation_not_abuse() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&i32::MAX.to_be_bytes()); // nfields
+        let mut buf = Vec::new();
+        put_object(&mut buf, "RecordDesc", 2, &payload);
+        let mut r = Reader::new(&buf);
+        let err = RecordDesc::read(&mut r).unwrap_err();
+        assert!(
+            matches!(err, RecordError::AipsIo(AipsIoError::Truncated { .. })),
+            "expected Truncated, got {err:?}"
+        );
+    }
+
+    /// Issue #50: an Array v3 `nelem` count far beyond the buffer must be the
+    /// ordinary truncation error, not a huge reservation (both the element
+    /// collect and the Bool packed buffer).
+    #[test]
+    fn huge_array_nelem_is_truncation_not_abuse() {
+        // Array<Int> v3: ndim 1, shape [1], nelem u32::MAX.
+        let mut arr = Vec::new();
+        arr.extend_from_slice(&1u32.to_be_bytes());
+        arr.extend_from_slice(&1u32.to_be_bytes());
+        arr.extend_from_slice(&u32::MAX.to_be_bytes());
+        let mut buf = Vec::new();
+        put_object(&mut buf, "Array<Int>", 3, &arr);
+        let mut r = Reader::new(&buf);
+        let err = read_array(&mut r, DataType::Int).unwrap_err();
+        assert!(
+            matches!(err, RecordError::AipsIo(AipsIoError::Truncated { .. })),
+            "expected Truncated, got {err:?}"
+        );
+
+        // Array<Bool> v3: nelem u32::MAX -> the packed buffer too.
+        let mut arr = Vec::new();
+        arr.extend_from_slice(&1u32.to_be_bytes());
+        arr.extend_from_slice(&1u32.to_be_bytes());
+        arr.extend_from_slice(&u32::MAX.to_be_bytes());
+        let mut buf = Vec::new();
+        put_object(&mut buf, "Array<Bool>", 3, &arr);
+        let mut r = Reader::new(&buf);
+        let err = read_array(&mut r, DataType::Bool).unwrap_err();
+        assert!(
+            matches!(err, RecordError::AipsIo(AipsIoError::Truncated { .. })),
+            "expected Truncated, got {err:?}"
+        );
     }
 
     #[test]

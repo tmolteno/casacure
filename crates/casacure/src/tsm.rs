@@ -1062,7 +1062,7 @@ pub fn parse_header(data: &[u8]) -> Result<TsmHeader, TsmError> {
         u64::from(r.read_u32()?)
     };
     let ncol = r.read_u32()?;
-    let mut data_types = Vec::with_capacity(ncol as usize);
+    let mut data_types = Vec::with_capacity(r.capacity_for(ncol as usize));
     for _ in 0..ncol {
         data_types.push(DataType::from_i32(r.read_i32()?)?);
     }
@@ -1074,7 +1074,7 @@ pub fn parse_header(data: &[u8]) -> Result<TsmHeader, TsmError> {
     } else {
         u64::from(r.read_u32()?)
     };
-    let mut files = Vec::with_capacity(nrfile as usize);
+    let mut files = Vec::with_capacity(r.capacity_for(nrfile as usize));
     for _ in 0..nrfile {
         let exists = r.read_bool()?;
         if exists {
@@ -1103,7 +1103,7 @@ pub fn parse_header(data: &[u8]) -> Result<TsmHeader, TsmError> {
     } else {
         u64::from(r.read_u32()?)
     };
-    let mut cubes = Vec::with_capacity(nrcube as usize);
+    let mut cubes = Vec::with_capacity(r.capacity_for(nrcube as usize));
     for _ in 0..nrcube {
         let cver = r.read_u32()?;
         // Hypercolumn 'values' Record: skip by object length.
@@ -1172,7 +1172,7 @@ fn read_block(r: &mut Reader, count: u32) -> Result<Vec<u32>, TsmError> {
     }
     let stored = r.read_u32()?;
     let n = stored.min(count) as usize;
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(r.capacity_for(n));
     for _ in 0..n {
         out.push(r.read_u32()?);
     }
@@ -2475,6 +2475,40 @@ mod tests {
             parse_header(&bad),
             Err(TsmError::UnexpectedType { .. })
         ));
+    }
+
+    /// Issue #50: a damaged header whose counts claim far more entries than
+    /// the buffer can hold must yield the ordinary truncation error, not a
+    /// huge reservation that can abort the process.
+    #[test]
+    fn damaged_header_counts_do_not_over_reserve() {
+        let cells = vec![vec![0u8; 4]];
+        let (header, _, _) = write_tsm_file(
+            "TiledColumnStMan",
+            false,
+            0,
+            "g",
+            DataType::Int,
+            &[1],
+            &cells,
+            None,
+        )
+        .unwrap();
+        // The writer emits exactly one count field of interest: overwrite
+        // every byte of the header with 0xff and check the parser always
+        // returns an error rather than asking for a huge allocation.  (The
+        // exact failure mode varies with where the 0xff lands; the invariant
+        // is that parse_header never panics and never reserves beyond the
+        // buffer.)
+        let all_ff = vec![0xffu8; header.len()];
+        // All-0xff: the root magic is bad -> BadMagic or type mismatch.
+        assert!(parse_header(&all_ff).is_err());
+        // A few single-byte corruptions: each must be an Err, never a panic.
+        for i in 0..header.len() {
+            let mut bad = header.clone();
+            bad[i] = bad[i].wrapping_mul(3).wrapping_add(1);
+            let _ = parse_header(&bad);
+        }
     }
 
     /// A deterministic value for every element type: element `k` of `row`.

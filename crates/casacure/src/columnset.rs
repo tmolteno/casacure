@@ -139,7 +139,7 @@ pub fn parse_column_set(
     let seq_count = r.read_u32()?;
     let nr = r.read_u32()?;
 
-    let mut data_managers = Vec::with_capacity(nr as usize);
+    let mut data_managers = Vec::with_capacity(r.capacity_for(nr as usize));
     for _ in 0..nr {
         let type_name = r.read_string()?;
         let sequence_nr = r.read_u32()?;
@@ -234,7 +234,7 @@ fn read_block_u32(r: &mut Reader<'_>) -> Result<Vec<u32>, ColumnSetError> {
         });
     }
     let n = r.read_u32()? as usize;
-    let mut values = Vec::with_capacity(n);
+    let mut values = Vec::with_capacity(r.capacity_for(n));
     for _ in 0..n {
         values.push(r.read_u32()?);
     }
@@ -601,5 +601,26 @@ mod tests {
                 found
             } if type_name == "StandardStMan" && found == "XXY"
         ));
+    }
+
+    /// Issue #50: a ColumnSet data-manager count far beyond the buffer must
+    /// be the ordinary truncation error, not a huge reservation.
+    #[test]
+    fn huge_dm_count_is_truncation_not_abuse() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(-2i32).to_be_bytes());
+        payload.extend_from_slice(&1u32.to_be_bytes()); // nrow
+        payload.extend_from_slice(&1u32.to_be_bytes()); // seq_count
+        payload.extend_from_slice(&u32::MAX.to_be_bytes()); // nr dms
+        let mut r = Reader::new(&payload);
+        let err = parse_column_set(
+            &mut r,
+            &[desc("COL", ColumnKind::Scalar(RecordValue::Int(0)))],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ColumnSetError::AipsIo(AipsIoError::Truncated { .. })),
+            "expected Truncated, got {err:?}"
+        );
     }
 }

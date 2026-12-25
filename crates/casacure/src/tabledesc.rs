@@ -668,7 +668,7 @@ pub fn parse_table_desc(r: &mut Reader<'_>) -> Result<TableDesc, TableDescError>
         }
     };
     let ncols = r.read_u32()?;
-    let mut columns = Vec::with_capacity(ncols as usize);
+    let mut columns = Vec::with_capacity(r.capacity_for(ncols as usize));
     for _ in 0..ncols {
         columns.push(parse_column_desc(r)?);
     }
@@ -1153,6 +1153,29 @@ mod tests {
         assert!(matches!(
             parse_table_desc(&mut r),
             Err(TableDescError::UnknownColumnClass(_))
+        ));
+    }
+
+    /// Issue #50: a `ncols` count far beyond the buffer must be the ordinary
+    /// truncation error, not a huge reservation.
+    #[test]
+    fn huge_ncols_is_truncation_not_abuse() {
+        let mut w = Writer::new();
+        w.put_object_start("TableDesc", 2);
+        w.put_string("T");
+        w.put_string("1");
+        w.put_string("");
+        crate::record::write_table_record(&mut w, &empty_record()).unwrap();
+        crate::record::write_table_record(&mut w, &empty_record()).unwrap();
+        w.put_u32(u32::MAX); // ncols
+        w.put_object_end();
+        let bytes = w.into_bytes();
+        let mut r = Reader::new(&bytes);
+        assert!(matches!(
+            parse_table_desc(&mut r),
+            Err(TableDescError::AipsIo(
+                crate::aipsio::AipsIoError::Truncated { .. }
+            ))
         ));
     }
 

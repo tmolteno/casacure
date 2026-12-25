@@ -86,6 +86,22 @@ impl<'a> Reader<'a> {
         self.pos
     }
 
+    /// Bytes left in the buffer at the current position.
+    pub fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    /// A `Vec` capacity for a count stored in the stream, capped at what is
+    /// left in the buffer (issue #50): every entry needs at least one byte
+    /// to decode, so a larger count can never decode and would only ask the
+    /// allocator for an attacker-sized reservation (`Vec::with_capacity`
+    /// failure aborts the process, which `catch_unwind` cannot stop).  The
+    /// loop still iterates to the stored count, so a file whose count does
+    /// fit still decodes all of it.
+    pub fn capacity_for(&self, count: usize) -> usize {
+        count.min(self.remaining())
+    }
+
     /// Skip `n` bytes.
     pub fn skip(&mut self, n: usize) -> Result<(), AipsIoError> {
         self.take(n)?;
@@ -221,7 +237,7 @@ impl<'a> Reader<'a> {
     pub fn read_iposition(&mut self) -> Result<Vec<i64>, AipsIoError> {
         let (version, _) = self.read_object(false, "IPosition")?;
         let n = self.read_u32()? as usize;
-        let mut dims = Vec::with_capacity(n);
+        let mut dims = Vec::with_capacity(self.capacity_for(n));
         for _ in 0..n {
             dims.push(match version {
                 1 => i64::from(self.read_i32()?),
@@ -495,5 +511,35 @@ mod tests {
         let bytes = w.into_bytes();
         let mut r = Reader::new(&bytes);
         assert_eq!(r.read_opaque().unwrap(), payload);
+    }
+
+    /// Issue #50: a count field claiming far more elements than the buffer
+    /// can hold must produce the normal truncation error, not a huge
+    /// reservation that aborts the process on allocator refusal.
+    #[test]
+    fn huge_iposition_count_is_truncation_not_abuse() {
+        // Framed "IPosition" v1 whose nelem claims u32::MAX elements.
+        let mut w = Writer::new();
+        w.put_object_start("IPosition", 1);
+        w.put_u32(u32::MAX);
+        w.put_object_end();
+        let bytes = w.into_bytes();
+        let mut r = Reader::new(&bytes);
+        let err = r.read_iposition().unwrap_err();
+        assert!(
+            matches!(err, AipsIoError::Truncated { .. }),
+            "expected Truncated, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn capacity_for_caps_at_remaining() {
+        let buf = [0u8; 10];
+        let mut r = Reader::new(&buf);
+        assert_eq!(r.remaining(), 10);
+        assert_eq!(r.capacity_for(usize::MAX), 10);
+        assert_eq!(r.capacity_for(3), 3);
+        r.skip(8).unwrap();
+        assert_eq!(r.capacity_for(usize::MAX), 2);
     }
 }

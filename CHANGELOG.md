@@ -5,6 +5,23 @@ subtasks are moved here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A damaged storage-manager header can no longer end the process with an
+  unbounded allocation** (#50).  `tsm::parse_header`,
+  `aipsio::Reader::read_iposition` and every other file-driven count
+  (`tabledesc`'s `ncols`, `columnset`'s data-manager count and `Block`
+  counts, `record`'s `RecordDesc` field count and `Array` element count,
+  `ssm`'s index stream / index count / string-bucket lengths, `ism`'s index
+  blocks and per-column row lists, `table.lock`'s sync counters) reserved a
+  `Vec` for the count *before* checking it against the buffer length.  One
+  wrong byte could ask for hundreds of GB; an allocator that refuses aborts
+  the process, which `catch_unwind` cannot catch.  Counts now reserve at
+  most what the buffer can still hold (`Reader::remaining` /
+  `capacity_for`), so an out-of-range count decodes to the ordinary
+  `Truncated` error; nine regression tests cover the damaged-header path
+  (including a single-byte corruption sweep of a real TSM header).
+
 ## [3.8.46] - 2026-12-02
 
 ### Added

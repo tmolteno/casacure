@@ -204,7 +204,7 @@ impl TableSyncData {
                 return Err(format!("unsupported table.lock Block version {bver}"));
             }
             let nelem = r.read_u32().map_err(|e| e.to_string())? as usize;
-            let mut counters = Vec::with_capacity(nelem);
+            let mut counters = Vec::with_capacity(r.capacity_for(nelem));
             for _ in 0..nelem {
                 counters.push(r.read_u32().map_err(|e| e.to_string())?);
             }

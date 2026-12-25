@@ -245,7 +245,9 @@ impl IsmFile {
             if c == column {
                 let nr = read_u32_e(b, pos, self.header.big_endian) as usize;
                 pos += 4;
-                let mut rows = Vec::with_capacity(nr);
+                // Issue #50: cap the reservation at what the bucket can hold
+                // (one byte per row entry at minimum).
+                let mut rows = Vec::with_capacity(nr.min(b.len()));
                 for _ in 0..nr {
                     let v = if use32 {
                         u64::from(read_u32_e(b, pos, self.header.big_endian))
@@ -255,7 +257,7 @@ impl IsmFile {
                     pos += if use32 { 4 } else { 8 };
                     rows.push(v);
                 }
-                let mut offsets = Vec::with_capacity(nr);
+                let mut offsets = Vec::with_capacity(nr.min(b.len()));
                 for _ in 0..nr {
                     offsets.push(read_u32_e(b, pos, self.header.big_endian));
                     pos += 4;
@@ -603,7 +605,7 @@ fn read_index_bytes(
         });
     }
     let n = r.read_u32()? as usize;
-    let mut rows = Vec::with_capacity(n);
+    let mut rows = Vec::with_capacity(r.capacity_for(n));
     for _ in 0..n {
         rows.push(if version > 1 {
             r.read_u64()?
@@ -620,7 +622,7 @@ fn read_index_bytes(
         });
     }
     let n = r.read_u32()? as usize;
-    let mut bucket_numbers = Vec::with_capacity(n);
+    let mut bucket_numbers = Vec::with_capacity(r.capacity_for(n));
     for _ in 0..n {
         bucket_numbers.push(r.read_u32()?);
     }
@@ -1149,6 +1151,34 @@ mod tests {
         assert!(matches!(
             f.read_scalar_cell(0, &d, 3),
             Err(IsmError::RowOutOfRange { .. })
+        ));
+    }
+
+    /// Issue #50: an ISMIndex block count far beyond the file must be the
+    /// ordinary truncation error, not a huge reservation.
+    #[test]
+    fn huge_index_block_count_is_truncation_not_abuse() {
+        let mut file = one_interval_file();
+        // The rows Block's element count follows its framed header; find the
+        // first Block inside the ISMIndex and rewrite its count to u32::MAX.
+        let tail = &file[DATA_START + 64..];
+        let magic = tail
+            .windows(4)
+            .position(|w| w == crate::aipsio::MAGIC.to_le_bytes())
+            .expect("ISMIndex magic");
+        // ISMIndex object from the magic: length(4) [len(4) "ISMIndex"(8)]
+        // version(4) nused(4), then the rows Block: length(4) [len(4)
+        // "Block"(5)] version(4) count(4) -- the count sits at magic + 45.
+        let count_off = magic + 4 + 4 + 8 + 4 + 4 + 4 + 4 + 5 + 4 + 4;
+        assert_eq!(
+            &file[DATA_START + 64 + count_off..DATA_START + 64 + count_off + 4],
+            &[2, 0, 0, 0]
+        );
+        file[DATA_START + 64 + count_off..DATA_START + 64 + count_off + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            IsmFile::parse(&file, false),
+            Err(IsmError::AipsIo(AipsIoError::Truncated { .. }))
         ));
     }
 

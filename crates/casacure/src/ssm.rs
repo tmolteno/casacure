@@ -173,7 +173,9 @@ pub fn st_ind_array_region(
     }
     let ndim = u32_at(f0i, p, big_endian)? as usize;
     p += 4;
-    let mut casa_dims: Vec<u32> = Vec::with_capacity(ndim);
+    // Issue #50: every dim needs 4 bytes in the index file, so the file
+    // length caps the reservation.
+    let mut casa_dims: Vec<u32> = Vec::with_capacity((ndim).min(f0i.len().saturating_sub(p) / 4));
     for _ in 0..ndim {
         let d = u32_at(f0i, p, big_endian)?;
         p += 4;
@@ -569,7 +571,10 @@ impl StandardStManFile {
                 length,
             });
         }
-        let mut out = Vec::with_capacity(length as usize);
+        // Issue #50: the payload is stored inside buckets of known size, so
+        // cap the reservation at what the file can hold.
+        let mut out =
+            Vec::with_capacity((length as usize).min(self.data.len().saturating_sub(DATA_START)));
         let mut b = bucket;
         let mut off = offset as i64;
         let mut remaining = i64::from(length);
@@ -1202,7 +1207,13 @@ fn read_index(
     }
     let bucket_size = header.bucket_size as usize;
     let idx_bucket_size = bucket_size - 8;
-    let mut stream = Vec::with_capacity(header.index_length as usize);
+    // Issue #50: cap both reservations at what the file can actually hold --
+    // one byte per index, one bucket per index bucket -- so a damaged header
+    // cannot ask the allocator for a huge reservation before the loop finds
+    // the file too short.
+    let mut stream = Vec::with_capacity(
+        (header.index_length as usize).min(data.len().saturating_sub(DATA_START)),
+    );
     let mut a_nr = header.index_length as usize;
     // First index bucket and its offset (0 = index spread over buckets).
     let mut bucket_nr = header.first_index_bucket as u32;
@@ -1238,7 +1249,7 @@ fn read_index(
     }
 
     let mut r = reader(&stream, big_endian);
-    let mut indices = Vec::with_capacity(header.nr_index as usize);
+    let mut indices = Vec::with_capacity(r.capacity_for(header.nr_index as usize));
     for _ in 0..header.nr_index {
         indices.push(read_index_object(&mut r)?);
     }
@@ -1296,7 +1307,7 @@ fn read_u32_or_u64_block(r: &mut Reader<'_>, version: u32) -> Result<Vec<u64>, S
         });
     }
     let n = r.read_u32()? as usize;
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(r.capacity_for(n));
     for _ in 0..n {
         out.push(if version == 1 {
             u64::from(r.read_u32()?)
@@ -1317,7 +1328,7 @@ fn read_u32_block(r: &mut Reader<'_>) -> Result<Vec<u32>, SsmError> {
         });
     }
     let n = r.read_u32()? as usize;
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(r.capacity_for(n));
     for _ in 0..n {
         out.push(r.read_u32()?);
     }
@@ -2069,7 +2080,9 @@ fn decode_header_string_content(content: &[u8]) -> Result<(Vec<u32>, Vec<String>
             length: 0,
         });
     }
-    let mut casa_dims = Vec::with_capacity(ndim as usize);
+    // Issue #50: cap the reservations at the content size; every entry
+    // needs at least one byte, so a larger count can never decode.
+    let mut casa_dims = Vec::with_capacity((ndim as usize).min(content.len()));
     for _ in 0..ndim {
         let d = read_i32(&mut p)?;
         if d < 0 {
@@ -2090,7 +2103,7 @@ fn decode_header_string_content(content: &[u8]) -> Result<(Vec<u32>, Vec<String>
     } else {
         logical.iter().map(|&d| d as usize).product()
     };
-    let mut strings = Vec::with_capacity(nelem);
+    let mut strings = Vec::with_capacity(nelem.min(content.len()));
     for _ in 0..nelem {
         let len = read_i32(&mut p)?;
         if len < 0 || p + len as usize > content.len() {
@@ -2139,7 +2152,7 @@ fn try_fixed_header_layout(content: &[u8], logical: &[u32], nelem: usize) -> Opt
         return None;
     }
     p += 4;
-    let mut strings = Vec::with_capacity(nelem);
+    let mut strings = Vec::with_capacity(nelem.min(content.len()));
     for _ in 0..nelem {
         let len = read_i32(p)?;
         if len < 0 {
@@ -2164,7 +2177,7 @@ fn try_fixed_header_layout(content: &[u8], logical: &[u32], nelem: usize) -> Opt
 /// `SSMDirColumn`; the shape comes from the column descriptor).
 fn decode_fixed_string_content(content: &[u8], nelem: usize) -> Result<Vec<String>, SsmError> {
     let mut p = 0usize;
-    let mut strings = Vec::with_capacity(nelem);
+    let mut strings = Vec::with_capacity(nelem.min(content.len()));
     for _ in 0..nelem {
         if p + 4 > content.len() {
             return Err(SsmError::BadStringRef {
@@ -2795,5 +2808,35 @@ mod tests {
                 expected: true
             })
         ));
+    }
+
+    /// Issue #50: an SSM header `nr_index` far beyond the file must not ask
+    /// for a huge reservation; the index read fails with an ordinary error.
+    #[test]
+    fn huge_nr_index_does_not_over_reserve() {
+        let mut file = build_file(256, &[&[]], &index_payload(&[0], &[0]));
+        // The framed root header ends at its version word + 4; index_length
+        // and nr_index are the two u32 payload fields right after it.  Read
+        // them from the object structure rather than a fixed offset.
+        let mut r = crate::aipsio::Reader::new(&file);
+        let obj = r.read_object_start(true).unwrap();
+        assert_eq!(obj.type_name, "StandardStMan");
+        let after_version = r.position(); // first payload field: bucket_size
+                                          // payload: bucket_size, nr_buckets, pers, nfree, first_free,
+                                          // nr_index_buckets, first_index_bucket, index_bucket_offset,
+                                          // last_string_bucket, index_length, nr_index  -- 11 u32/i32 fields.
+        let nr_index_off = after_version + 10 * 4;
+        assert_eq!(
+            u32::from_be_bytes(file[nr_index_off..nr_index_off + 4].try_into().unwrap()),
+            1
+        );
+        file[nr_index_off..nr_index_off + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        // index_length stays small; the index stream is short, so the loop
+        // over u32::MAX indices must hit truncation on its first read.
+        let err = StandardStManFile::parse(&file, true).unwrap_err();
+        assert!(
+            matches!(err, SsmError::AipsIo(AipsIoError::Truncated { .. })),
+            "expected Truncated, got {err:?}"
+        );
     }
 }
